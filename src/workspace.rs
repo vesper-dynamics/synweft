@@ -129,6 +129,7 @@ impl Workspace {
             window.focus(&focus, cx);
             let local_port = crate::model::LocalEndpoint::default_port();
             let mut preferences = Settings::load().unwrap_or_default();
+            bd_gui::set_theme(preferences.desktop_theme());
             if let Some(env_model) = crate::model::LocalEndpoint::env_model() {
                 preferences.model = env_model;
             }
@@ -502,10 +503,19 @@ impl Workspace {
                     &["Push to talk (ready)", "Muted", "Continuous (planned)"],
                 );
             }
+            "theme" => {
+                self.preferences.theme =
+                    next(&self.preferences.theme, &["Vesper", "Obsidian", "Dawn"]);
+                bd_gui::set_theme(self.preferences.desktop_theme());
+            }
             _ => return,
         }
         self.remember();
         cx.notify();
+    }
+
+    pub fn cycle_theme(&mut self, cx: &mut Context<Self>) {
+        self.cycle_agent_setting("theme", cx);
     }
 
     pub fn trigger_voice(&mut self, cx: &mut Context<Self>) {
@@ -760,6 +770,10 @@ impl Workspace {
                 }
                 "m" if key.modifiers.shift => {
                     self.toggle_preview(cx);
+                    return;
+                }
+                "t" if !key.modifiers.shift => {
+                    self.cycle_theme(cx);
                     return;
                 }
                 "d" if matches!(self.view, View::Chat | View::Dock) && key.modifiers.shift => {

@@ -19,6 +19,7 @@ pub(crate) struct Settings {
     pub bottom: f32,
     pub font_size: f32,
     pub keys: String,
+    pub theme: String,
     pub model: String,
     pub context_scope: String,
     pub tools_mode: String,
@@ -37,6 +38,7 @@ impl Default for Settings {
             bottom: 160.,
             font_size: 15.,
             keys: "Code".into(),
+            theme: "Vesper".into(),
             model: "Local (offline)".into(),
             context_scope: "Active draft".into(),
             tools_mode: "Read · Diff · Git".into(),
@@ -51,6 +53,14 @@ impl Settings {
             "Vim" => Keymap::Vim,
             "Helix" => Keymap::Helix,
             _ => Keymap::Code,
+        }
+    }
+
+    pub fn desktop_theme(&self) -> bd_gui::DesktopTheme {
+        match self.theme.as_str() {
+            "Obsidian" => bd_gui::DesktopTheme::Obsidian,
+            "Dawn" => bd_gui::DesktopTheme::Dawn,
+            _ => bd_gui::DesktopTheme::Vesper,
         }
     }
 
@@ -71,6 +81,9 @@ impl Settings {
         value.right = value.right.clamp(280., 720.);
         value.bottom = value.bottom.clamp(100., 480.);
         if !matches!(value.keys.as_str(), "Code" | "Helix" | "Vim") {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        if !matches!(value.theme.as_str(), "Vesper" | "Obsidian" | "Dawn") {
             return Err(io::ErrorKind::InvalidData.into());
         }
         Ok(value)

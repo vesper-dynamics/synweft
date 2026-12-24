@@ -2,7 +2,7 @@
 //! expanded 3-column Conversation focus sharing the exact same live state.
 use super::*;
 use bd_collaboration::{Contribution, Participant};
-use bd_gui::{Role, badge, button, card, color, pill, row, section_label};
+use bd_gui::{Role, badge, banner, button, card, color, pill, row, section_label, select_button};
 use gpui::{div, prelude::*, px};
 
 pub(super) const PLUGIN: Plugin = Plugin {
@@ -186,19 +186,7 @@ pub(super) fn thread(host: &Workspace, compact: bool, cx: &mut Context<Workspace
         );
     }
     if let Some(err) = &host.model_status {
-        messages = messages.child(
-            div()
-                .mb_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(color(Role::Border))
-                .bg(color(Role::Raised))
-                .px_3()
-                .py_2()
-                .text_size(px(12.))
-                .text_color(color(Role::Alert))
-                .child(err.clone()),
-        );
+        messages = messages.child(div().mb_3().child(banner(err.clone(), Role::Alert)));
     }
     if journal.head() == journal.floor() && host.streaming_reply.is_none() {
         messages = messages.child(
@@ -472,38 +460,11 @@ fn agent_setting_row(
         .gap_1()
         .child(section_label(label))
         .child(
-            div()
-                .id(id)
-                .role(gpui::Role::Button)
-                .aria_label(format!("Change {label}"))
-                .cursor_pointer()
-                .rounded_lg()
-                .border_1()
-                .border_color(color(Role::Border))
-                .bg(color(Role::Raised))
-                .px_3()
-                .py_2()
-                .hover(|d| d.bg(color(Role::Hover)))
-                .on_click(cx.listener(move |host, _, _, cx| {
+            select_button(id, label, value.to_owned()).on_click(cx.listener(
+                move |host, _, _, cx| {
                     host.cycle_agent_setting(field, cx);
-                }))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .text_color(color(Role::Body))
-                                .truncate()
-                                .child(value.to_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(color(Role::Muted))
-                                .child("▾"),
-                        ),
-                ),
+                },
+            )),
         )
 }
 
@@ -599,6 +560,13 @@ pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Di
             "Voice",
             &host.preferences.voice_mode,
             "voice",
+            cx,
+        ))
+        .child(agent_setting_row(
+            "agent-theme",
+            "Theme",
+            &host.preferences.theme,
+            "theme",
             cx,
         ))
         .child(context_card)

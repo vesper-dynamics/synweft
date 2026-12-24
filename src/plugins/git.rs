@@ -3,8 +3,8 @@
 use super::*;
 use crate::chrome::Panel;
 use bd_git::{DiffLine, FileDiff, LineKind, RepoSnapshot, SpanKind};
-use bd_gui::{Role, badge, button, card, color, pill, row, section_label};
-use gpui::{Context, Div, Keystroke, ScrollHandle, StyledText, div, prelude::*, px, rgb};
+use bd_gui::{Role, badge, button, card, color, palette, pill, row, section_label, status_badge};
+use gpui::{Context, Div, Keystroke, ScrollHandle, StyledText, div, prelude::*, px};
 use std::path::{Path, PathBuf};
 
 pub(super) const PLUGIN: Plugin = Plugin {
@@ -233,6 +233,7 @@ fn input(host: &mut Workspace, key: &Keystroke) -> Result<(), &'static str> {
 }
 
 fn styled_diff_line(line: &DiffLine) -> StyledText {
+    let pal = palette();
     let mut text = String::new();
     let mut runs = Vec::new();
     for span in &line.spans {
@@ -240,37 +241,37 @@ fn styled_diff_line(line: &DiffLine) -> StyledText {
         text.push_str(&span.text);
         let style = match (line.kind, span.kind) {
             (LineKind::Added, _) => gpui::HighlightStyle {
-                color: Some(color(Role::Success)),
+                color: Some(pal.success),
                 ..Default::default()
             },
             (LineKind::Removed, _) => gpui::HighlightStyle {
-                color: Some(color(Role::Error)),
+                color: Some(pal.error),
                 ..Default::default()
             },
             (LineKind::Modified, SpanKind::Removed) => gpui::HighlightStyle {
-                color: Some(color(Role::Error)),
-                background_color: Some(rgb(0x4a2230).into()),
+                color: Some(pal.error),
+                background_color: Some(pal.diff_removed_inline),
                 strikethrough: Some(gpui::StrikethroughStyle {
                     thickness: px(1.),
-                    color: Some(color(Role::Error)),
+                    color: Some(pal.error),
                 }),
                 ..Default::default()
             },
             (LineKind::Modified, SpanKind::Inserted) => gpui::HighlightStyle {
-                color: Some(color(Role::Success)),
-                background_color: Some(rgb(0x1b3d35).into()),
+                color: Some(pal.success),
+                background_color: Some(pal.diff_added_inline),
                 ..Default::default()
             },
             (_, SpanKind::Unchanged) => gpui::HighlightStyle {
-                color: Some(color(Role::Body)),
+                color: Some(pal.body),
                 ..Default::default()
             },
             (_, SpanKind::Removed) => gpui::HighlightStyle {
-                color: Some(color(Role::Error)),
+                color: Some(pal.error),
                 ..Default::default()
             },
             (_, SpanKind::Inserted) => gpui::HighlightStyle {
-                color: Some(color(Role::Success)),
+                color: Some(pal.success),
                 ..Default::default()
             },
         };
@@ -592,8 +593,8 @@ fn render_diff_pane(git: &GitState, cx: &mut Context<Workspace>) -> Div {
                                 .truncate()
                                 .child(diff.path.clone()),
                         )
-                        .child(badge(format!("+{}", diff.additions), false))
-                        .child(badge(format!("-{}", diff.deletions), false)),
+                        .child(status_badge(format!("+{}", diff.additions), Role::Success))
+                        .child(status_badge(format!("-{}", diff.deletions), Role::Error)),
                 )
                 .child(
                     row()
@@ -712,6 +713,7 @@ fn render_diff_pane(git: &GitState, cx: &mut Context<Workspace>) -> Div {
                 } else {
                     hunk.to_unified_lines()
                 };
+                let pal = palette();
                 for line in &lines {
                     let lineno = line
                         .new_line
@@ -719,9 +721,9 @@ fn render_diff_pane(git: &GitState, cx: &mut Context<Workspace>) -> Div {
                         .map_or_else(|| "    ".into(), |n| format!("{n:>4}"));
                     let (marker, marker_role, row_bg) = match line.kind {
                         LineKind::Context => (" ", Role::Gutter, None),
-                        LineKind::Added => ("+", Role::Success, Some(rgb(0x162925))),
-                        LineKind::Removed => ("-", Role::Error, Some(rgb(0x2d1a22))),
-                        LineKind::Modified => ("~", Role::Changed, Some(rgb(0x231d29))),
+                        LineKind::Added => ("+", Role::Success, Some(pal.diff_added_bg)),
+                        LineKind::Removed => ("-", Role::Error, Some(pal.diff_removed_bg)),
+                        LineKind::Modified => ("~", Role::Changed, Some(pal.diff_modified_bg)),
                     };
                     body = body.child(
                         div()

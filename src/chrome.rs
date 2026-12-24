@@ -1,6 +1,9 @@
 //! Minimal window furniture. Let the compositor perform all native moves and resizes.
 use crate::{plugins::View, workspace::Workspace};
-use bd_gui::{Role, badge, color, pill, row, segmented_track, tool};
+use bd_gui::{
+    Role, activity_rail, badge, color, drag_spacer, pill, row, segmented_track, titlebar_shell,
+    tool,
+};
 use gpui::{
     Context, CursorStyle, Div, MouseButton, Stateful, Window, canvas, div, point, prelude::*, px,
 };
@@ -216,18 +219,7 @@ impl Workspace {
 
     pub fn rail(&self, cx: &mut Context<Self>) -> Div {
         let (left, _) = self.widths();
-        div()
-            .flex_none()
-            .w(px(44.))
-            .h_full()
-            .py_2()
-            .bg(color(Role::Panel))
-            .border_r_1()
-            .border_color(color(Role::Border))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_between()
+        activity_rail()
             .child(
                 div()
                     .flex()
@@ -307,19 +299,6 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position))
             });
 
-        let drag_spacer = || {
-            div().flex_1().min_w(px(12.)).h_full().when(client, |d| {
-                d.on_mouse_down(MouseButton::Left, |event, window, _| {
-                    if event.click_count == 2 {
-                        window.zoom_window();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-                .on_mouse_down(MouseButton::Right, |e, w, _| w.show_window_menu(e.position))
-            })
-        };
-
         let focus_switcher = segmented_track()
             .child(
                 pill("focus-editor", "Editor", in_editor)
@@ -335,21 +314,20 @@ impl Workspace {
             );
 
         let (_, right) = self.widths();
-        row()
-            .flex_none()
-            .w_full()
-            .h(px(42.))
-            .px_2()
-            .gap_1()
-            .bg(color(Role::Panel))
-            .text_size(px(13.))
-            .text_color(color(Role::Muted))
-            .border_b_1()
-            .border_color(color(Role::Border))
+        let theme_label: &'static str = match self.preferences.theme.as_str() {
+            "Obsidian" => "Obsidian",
+            "Dawn" => "Dawn",
+            _ => "Vesper",
+        };
+        titlebar_shell()
             .child(brand)
-            .child(drag_spacer())
+            .child(drag_spacer(client))
             .child(focus_switcher)
-            .child(drag_spacer())
+            .child(drag_spacer(client))
+            .child(
+                pill("theme-switcher", theme_label, false)
+                    .on_click(cx.listener(|h, _, _, cx| h.cycle_theme(cx))),
+            )
             .when(is_md && in_editor, |d| {
                 d.child(
                     icon(
