@@ -5,6 +5,7 @@ mod files;
 mod input;
 mod keys;
 mod markdown;
+mod model;
 mod plugins;
 mod settings;
 mod space;

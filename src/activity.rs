@@ -369,6 +369,43 @@ impl Session {
         Ok(())
     }
 
+    /// Append a completed local-model assistant reply to the journal and context window.
+    pub fn append_assistant_reply(&mut self, reply: &str) -> Result<(), &'static str> {
+        let trimmed = reply.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        if self.journal.remaining() <= usize::from(self.proposal.is_some()) {
+            return Err("No room in journal for assistant reply");
+        }
+        let mut end = trimmed.len().min(4096);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        let text = trimmed[..end].to_owned();
+        let cursor = self
+            .journal
+            .append(
+                Participant::Agent(1),
+                None,
+                Contribution::Message { text, target: None },
+            )
+            .map_err(|_| "Cannot record assistant reply")?;
+        let doc = self.name().to_owned();
+        self.window.link(
+            EntityRef::Event(cursor),
+            EntityRef::Document {
+                id: doc,
+                revision: self.snapshot().revision(),
+            },
+            "replies_about",
+            Provenance::Explicit,
+            None,
+        );
+        self.posted = true;
+        Ok(())
+    }
+
     /// Persist this activity's journal, causal context window, and anchored passages to `store`.
     pub fn persist(&self, store: &Store) -> Result<(), &'static str> {
         let now_ms = std::time::SystemTime::now()

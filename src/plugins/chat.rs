@@ -142,7 +142,7 @@ pub(super) fn thread(host: &Workspace, compact: bool, cx: &mut Context<Workspace
                             .line_height(px(host.preferences.font_size.min(15.) + 7.))
                             .child(text.clone()),
                     )
-                    .when(!human, |post| {
+                    .when(!human && host.session.source.is_none(), |post| {
                         post.child(row().pt_1().child(
                             button("review-message", label, true).on_click(
                                 cx.listener(|host, _, _, cx| host.switch(View::Review, cx)),
@@ -152,7 +152,55 @@ pub(super) fn thread(host: &Workspace, compact: bool, cx: &mut Context<Workspace
             messages = messages.child(post);
         }
     }
-    if journal.head() == journal.floor() {
+    if let Some(streaming) = &host.streaming_reply {
+        let display = if streaming.is_empty() {
+            "Thinking…".to_owned()
+        } else {
+            streaming.clone()
+        };
+        messages = messages.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .mb_4()
+                .mr_2()
+                .rounded_xl()
+                .border_1()
+                .border_color(color(Role::Accent))
+                .bg(color(Role::Raised))
+                .px_4()
+                .py_3()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(color(Role::Accent))
+                        .child(format!("✦  {} · Streaming", host.preferences.model)),
+                )
+                .child(
+                    div()
+                        .text_size(px(host.preferences.font_size.min(15.)))
+                        .line_height(px(host.preferences.font_size.min(15.) + 7.))
+                        .child(display),
+                ),
+        );
+    }
+    if let Some(err) = &host.model_status {
+        messages = messages.child(
+            div()
+                .mb_3()
+                .rounded_lg()
+                .border_1()
+                .border_color(color(Role::Border))
+                .bg(color(Role::Raised))
+                .px_3()
+                .py_2()
+                .text_size(px(12.))
+                .text_color(color(Role::Alert))
+                .child(err.clone()),
+        );
+    }
+    if journal.head() == journal.floor() && host.streaming_reply.is_none() {
         messages = messages.child(
             div()
                 .text_size(px(13.))
@@ -208,28 +256,51 @@ pub(super) fn thread(host: &Workspace, compact: bool, cx: &mut Context<Workspace
                             "Local to this session"
                         }),
                 )
-                .child(row().gap_1().child(mic).child(
-                    crate::chrome::icon("send", "Post note   Enter", true).on_click(cx.listener(
-                        move |host, _, _, cx| {
-                            if host.composition.is_none() {
-                                host.switch(field, cx);
-                                host.notice = host.post().err();
-                                cx.notify();
-                            }
-                        },
-                    )),
-                )),
+                .child(
+                    row()
+                        .gap_1()
+                        .child(mic)
+                        .when(host.streaming_reply.is_some(), |d| {
+                            d.child(
+                                button("stop-stream", "Stop", false)
+                                    .on_click(cx.listener(|host, _, _, cx| host.cancel_stream(cx))),
+                            )
+                        })
+                        .when(host.streaming_reply.is_none(), |d| {
+                            d.child(
+                                crate::chrome::icon("send", "Post note   Enter", true).on_click(
+                                    cx.listener(move |host, _, _, cx| {
+                                        if host.composition.is_none() {
+                                            host.switch(field, cx);
+                                            host.notice = host.submit_note(cx).err();
+                                            cx.notify();
+                                        }
+                                    }),
+                                ),
+                            )
+                        }),
+                ),
         );
 
     let header = if compact {
+        let model_label = if host.preferences.model == "Local (offline)" {
+            "Offline".to_owned()
+        } else {
+            host.preferences.model.clone()
+        };
         row()
             .text_size(px(13.))
             .justify_between()
             .child(
                 row()
                     .gap_2()
+                    .min_w_0()
                     .child(div().text_color(color(Role::Accent)).child("✦"))
-                    .child("AI · Assistant"),
+                    .child("AI")
+                    .child(badge(
+                        model_label,
+                        host.preferences.model != "Local (offline)",
+                    )),
             )
             .child(
                 crate::chrome::icon("enlarge", "Expand conversation   Ctrl 2", false)
@@ -483,6 +554,25 @@ pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Di
             "model",
             cx,
         ))
+        .child(
+            div()
+                .id("refresh-models")
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(color(Role::Accent))
+                .hover(|d| d.underline())
+                .child(if host.local_models.is_empty() {
+                    format!("↻ Scan 127.0.0.1:{} for local models", host.local_port)
+                } else {
+                    format!(
+                        "↻ {} local models on :{}",
+                        host.local_models.len(),
+                        host.local_port
+                    )
+                })
+                .on_click(cx.listener(|host, _, _, cx| host.refresh_local_models(cx))),
+        )
         .child(agent_setting_row(
             "agent-context",
             "Context",

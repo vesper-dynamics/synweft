@@ -87,6 +87,11 @@ pub(crate) struct Workspace {
     transition_started: Option<std::time::Instant>,
     pub store: Option<bd_collaboration::Store>,
     pub saved_activities: Vec<bd_collaboration::ActivitySummary>,
+    pub local_port: u16,
+    pub local_models: Vec<String>,
+    pub streaming_reply: Option<String>,
+    stream_cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub model_status: Option<String>,
     pub code: crate::surface::Viewport,
     pub note: crate::surface::Viewport,
     pub composition: Option<crate::input::Composition>,
@@ -118,7 +123,11 @@ impl Workspace {
         let entity = cx.new(|cx| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
-            let preferences = Settings::load().unwrap_or_default();
+            let local_port = crate::model::LocalEndpoint::default_port();
+            let mut preferences = Settings::load().unwrap_or_default();
+            if let Some(env_model) = crate::model::LocalEndpoint::env_model() {
+                preferences.model = env_model;
+            }
             let store = dirs::data_local_dir()
                 .map(|dir| dir.join("synweft/store"))
                 .and_then(|path| bd_collaboration::Store::open(path).ok());
@@ -126,7 +135,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|s| s.list().ok())
                 .unwrap_or_default();
-            Workspace {
+            let mut host = Workspace {
                 focus,
                 session,
                 git,
@@ -141,6 +150,11 @@ impl Workspace {
                 transition_started: None,
                 store,
                 saved_activities,
+                local_port,
+                local_models: Vec::new(),
+                streaming_reply: None,
+                stream_cancel: None,
+                model_status: None,
                 code: Default::default(),
                 note: Default::default(),
                 composition: None,
@@ -160,7 +174,9 @@ impl Workspace {
                 saving: false,
                 closing: false,
                 menu: crate::plugins::menu::Menu::new(View::Editor),
-            }
+            };
+            host.refresh_local_models(cx);
+            host
         });
         let handle = entity.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
@@ -238,6 +254,191 @@ impl Workspace {
         }
     }
 
+    pub fn refresh_local_models(&mut self, cx: &mut Context<Self>) {
+        let port = self.local_port;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::model::discover_models(port));
+        });
+        cx.spawn(async move |this, cx| {
+            loop {
+                match rx.try_recv() {
+                    Ok(Ok(models)) => {
+                        let _ = this.update(cx, |host, cx| {
+                            host.local_models = models;
+                            host.model_status = None;
+                            if host.preferences.model == "Local (offline)"
+                                && let Some(first) = host.local_models.first()
+                            {
+                                host.preferences.model = first.clone();
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Ok(Err(_)) => {
+                        let _ = this.update(cx, |host, cx| {
+                            host.local_models.clear();
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(60))
+                            .await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn cancel_stream(&mut self, cx: &mut Context<Self>) {
+        if let Some(flag) = self.stream_cancel.take() {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(partial) = self.streaming_reply.take()
+            && !partial.trim().is_empty()
+        {
+            let _ = self.session.append_assistant_reply(&partial);
+            self.persist_active();
+        }
+        cx.notify();
+    }
+
+    pub fn submit_note(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        let selected_text = {
+            let range = self.session.selection.range();
+            if !range.is_empty() {
+                self.session.snapshot().read(range)
+            } else {
+                None
+            }
+        };
+        self.post()?;
+        if self.preferences.model != "Local (offline)" {
+            self.start_local_reply(selected_text, cx);
+        }
+        Ok(())
+    }
+
+    fn start_local_reply(&mut self, selected_text: Option<String>, cx: &mut Context<Self>) {
+        if self.streaming_reply.is_some() {
+            self.cancel_stream(cx);
+        }
+        let doc_text = self.field_text(View::Editor);
+        let revolving_labels: Vec<String> = self
+            .session
+            .window
+            .active()
+            .into_iter()
+            .map(|item| item.label.clone())
+            .collect();
+        let system = crate::model::build_system_prompt(
+            self.session.name(),
+            &doc_text,
+            selected_text.as_deref(),
+            &self.preferences.context_scope,
+            &revolving_labels,
+        );
+        let mut messages = vec![crate::model::ChatMessage {
+            role: "system",
+            content: system,
+        }];
+        let events = self
+            .session
+            .journal
+            .since(self.session.journal.floor())
+            .unwrap_or_default();
+        let start = events.len().saturating_sub(12);
+        for event in &events[start..] {
+            if let bd_collaboration::Contribution::Message { text, target } = &event.content {
+                let role = match event.author {
+                    bd_collaboration::Participant::Person(_) => "user",
+                    bd_collaboration::Participant::Agent(_) => "assistant",
+                };
+                let content = if let Some(id) = target.filter(|id| *id > 1)
+                    && let Some(ref_label) = self.session.reference(id)
+                {
+                    format!("[Passage {ref_label}]\n{text}")
+                } else {
+                    text.clone()
+                };
+                messages.push(crate::model::ChatMessage { role, content });
+            }
+        }
+
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let endpoint = crate::model::LocalEndpoint {
+            port: self.local_port,
+            model: self.preferences.model.clone(),
+        };
+        let rx = crate::model::spawn_stream(endpoint, messages, cancel.clone());
+        self.stream_cancel = Some(cancel);
+        self.streaming_reply = Some(String::new());
+        self.model_status = None;
+        self.chat_scroll.scroll_to_bottom();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                let mut finished = false;
+                let mut got_any = false;
+                while let Ok(ev) = rx.try_recv() {
+                    got_any = true;
+                    match ev {
+                        crate::model::StreamEvent::Delta(chunk) => {
+                            let _ = this.update(cx, |host, cx| {
+                                if let Some(buf) = &mut host.streaming_reply {
+                                    buf.push_str(&chunk);
+                                    host.chat_scroll.scroll_to_bottom();
+                                    cx.notify();
+                                }
+                            });
+                        }
+                        crate::model::StreamEvent::Done => {
+                            let _ = this.update(cx, |host, cx| {
+                                host.stream_cancel = None;
+                                if let Some(reply) = host.streaming_reply.take() {
+                                    if let Err(err) = host.session.append_assistant_reply(&reply) {
+                                        host.notice = Some(err);
+                                    } else {
+                                        host.persist_active();
+                                    }
+                                }
+                                host.chat_scroll.scroll_to_bottom();
+                                cx.notify();
+                            });
+                            finished = true;
+                            break;
+                        }
+                        crate::model::StreamEvent::Error(err) => {
+                            let _ = this.update(cx, |host, cx| {
+                                host.stream_cancel = None;
+                                host.streaming_reply = None;
+                                host.model_status = Some(err);
+                                cx.notify();
+                            });
+                            finished = true;
+                            break;
+                        }
+                    }
+                }
+                if finished {
+                    break;
+                }
+                if !got_any {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(25))
+                        .await;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub fn cycle_agent_setting(&mut self, field: &'static str, cx: &mut Context<Self>) {
         let next = |current: &str, choices: &[&str]| -> String {
             let idx = choices.iter().position(|c| *c == current).unwrap_or(0);
@@ -245,14 +446,23 @@ impl Workspace {
         };
         match field {
             "model" => {
-                self.preferences.model = next(
-                    &self.preferences.model,
-                    &[
-                        "Local (offline)",
-                        "Loopback · primary",
-                        "Loopback · fast worker",
-                    ],
-                );
+                if self.local_models.is_empty() {
+                    self.refresh_local_models(cx);
+                    self.preferences.model = "Local (offline)".into();
+                    self.model_status = Some(format!(
+                        "Scanning 127.0.0.1:{} for local models…",
+                        self.local_port
+                    ));
+                } else {
+                    let mut choices = vec!["Local (offline)".to_owned()];
+                    choices.extend(self.local_models.iter().cloned());
+                    let idx = choices
+                        .iter()
+                        .position(|c| c == &self.preferences.model)
+                        .unwrap_or(0);
+                    self.preferences.model = choices[(idx + 1) % choices.len()].clone();
+                    self.model_status = None;
+                }
             }
             "context" => {
                 self.preferences.context_scope = next(

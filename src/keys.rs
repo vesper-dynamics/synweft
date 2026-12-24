@@ -78,7 +78,7 @@ impl Workspace {
                     .ok_or("No text on clipboard")?;
                 self.replace(range, &text)?;
             }
-            "enter" if !code && !shift => self.post()?,
+            "enter" if !code && !shift => self.submit_note(cx)?,
             "enter" if !command => self.replace(range, "\n")?,
             "tab" if code && !command => self.replace(range, "    ")?,
             "backspace" | "delete" => {
