@@ -1,0 +1,38 @@
+[workspace]
+members = []
+resolver = "3"
+
+[workspace.dependencies]
+gpui = "=0.3.0"
+bd-collaboration = { version = "=0.5.0-dev", path = "../bd-collaboration" }
+bd-editor = { version = "=0.5.0-dev", path = "../bd-editor" }
+bd-git = { version = "=0.5.0-dev", path = "../bd-git" }
+bd-gui = { version = "=0.5.0-dev", path = "../bd-gui" }
+
+[package]
+name = "synweft"
+version = "0.5.0-dev"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "A shared workspace for editing, conversation and review"
+
+[dependencies]
+gpui.workspace = true
+unicode-segmentation = "1.14"
+unicode-width = "0.2"
+tempfile = "3.27"
+dirs = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+bd-collaboration.workspace = true
+bd-editor.workspace = true
+bd-git.workspace = true
+bd-gui.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[profile.dev]
+debug = 0

@@ -1,0 +1,679 @@
+//! Trusted application host. The current activity outlives individual views.
+use crate::{
+    activity::Session,
+    plugins::{View, views},
+};
+use crate::{chrome::Panel, settings::Settings};
+use bd_editor::document::bindings::Bindings;
+use bd_gui::{Role, color};
+use gpui::{App, Context, FocusHandle, KeyDownEvent, ScrollHandle, Window, div, prelude::*, px};
+use std::path::Path;
+
+/// Open a temporary local sample, optionally inspecting a trusted Git root once.
+pub fn run(root: Option<&Path>) -> Result<(), &'static str> {
+    run_space(None, None, root)
+}
+
+/// Open a bounded UTF-8 draft from a trusted local path, with an optional Git root.
+/// The original file is never a save target.
+pub fn run_file(path: &Path, root: Option<&Path>) -> Result<(), &'static str> {
+    run_space(None, Some(path), root)
+}
+
+/// Start a space with independently authorized project, text and Git paths.
+/// Only immediate children of the project folder are listed on startup.
+pub fn run_space(
+    project: Option<&Path>,
+    path: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<(), &'static str> {
+    let session = if let Some(path) = path {
+        Session::import(path)?
+    } else {
+        Session::sample()?
+    };
+    let mut space = crate::space::Space::default();
+    let show_project = project.is_some();
+    if let Some(project) = project {
+        let path = std::path::absolute(project).map_err(|_| "Invalid project folder")?;
+        space.folder(&path, true)?;
+    }
+    let git = root
+        .map(bd_git::inspect)
+        .transpose()
+        .map_err(|_| "Cannot read Git status. Supply a trusted worktree root.")?;
+    let opened = std::rc::Rc::new(std::cell::Cell::new(false));
+    let success = opened.clone();
+    bd_gui::application().run(move |cx: &mut App| {
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        let result = cx.open_window(bd_gui::client_window(cx), move |window, cx| {
+            window.set_window_title(&format!("Synweft · {}", session.name()));
+            let app = Workspace::open(session, git, window, cx);
+            app.update(cx, |host, _| {
+                host.space = space;
+                if show_project {
+                    host.preferences.explorer = true;
+                }
+            });
+            app
+        });
+        cx.spawn(async move |cx| match result.await {
+            Ok(_) => {
+                success.set(true);
+                cx.update(|cx| cx.activate(true));
+            }
+            Err(error) => {
+                eprintln!("Cannot open Synweft: {error}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+    });
+    opened.get().then_some(()).ok_or("Window failed to open")
+}
+
+pub(crate) struct Workspace {
+    pub focus: FocusHandle,
+    pub session: Session,
+    pub git: Option<bd_git::Status>,
+    pub view: View,
+    pub notice: Option<&'static str>,
+    pub chat_scroll: ScrollHandle,
+    pub preview_scroll: ScrollHandle,
+    pub last_preview_block: Option<usize>,
+    pub chat_t: f32,
+    transition_from: f32,
+    transition_target: f32,
+    transition_started: Option<std::time::Instant>,
+    pub store: Option<bd_collaboration::Store>,
+    pub saved_activities: Vec<bd_collaboration::ActivitySummary>,
+    pub code: crate::surface::Viewport,
+    pub note: crate::surface::Viewport,
+    pub composition: Option<crate::input::Composition>,
+    pub dragging: bool,
+    pub space: crate::space::Space,
+    pub preferences: Settings,
+    pub previous: Settings,
+    pub bindings: Bindings,
+    pub register: String,
+    title: String,
+    pub width: f32,
+    pub height: f32,
+    pub quiet: bool,
+    pub git_panel: bool,
+    pub drag_panel: Option<Panel>,
+    pub saved: u64,
+    pub saving: bool,
+    pub closing: bool,
+    pub menu: crate::plugins::menu::Menu,
+}
+
+impl Workspace {
+    fn open(
+        session: Session,
+        git: Option<bd_git::Status>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::Entity<Self> {
+        let entity = cx.new(|cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let preferences = Settings::load().unwrap_or_default();
+            let store = dirs::data_local_dir()
+                .map(|dir| dir.join("synweft/store"))
+                .and_then(|path| bd_collaboration::Store::open(path).ok());
+            let saved_activities = store
+                .as_ref()
+                .and_then(|s| s.list().ok())
+                .unwrap_or_default();
+            Workspace {
+                focus,
+                session,
+                git,
+                view: View::Editor,
+                notice: None,
+                chat_scroll: ScrollHandle::new(),
+                preview_scroll: ScrollHandle::new(),
+                last_preview_block: None,
+                chat_t: 0.0,
+                transition_from: 0.0,
+                transition_target: 0.0,
+                transition_started: None,
+                store,
+                saved_activities,
+                code: Default::default(),
+                note: Default::default(),
+                composition: None,
+                dragging: false,
+                space: Default::default(),
+                bindings: Bindings::new(preferences.keymap()),
+                register: String::new(),
+                previous: preferences.clone(),
+                preferences,
+                title: String::new(),
+                width: 1040.,
+                height: 680.,
+                quiet: false,
+                git_panel: false,
+                drag_panel: None,
+                saved: 0,
+                saving: false,
+                closing: false,
+                menu: crate::plugins::menu::Menu::new(View::Editor),
+            }
+        });
+        let handle = entity.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            handle
+                .update(cx, |host, cx| host.can_close(cx))
+                .unwrap_or(true)
+        });
+        entity
+    }
+    pub fn reset_keys(&mut self) {
+        self.bindings = Bindings::new(self.preferences.keymap());
+    }
+
+    pub fn show_preview(&self) -> bool {
+        self.preferences.preview && crate::markdown::is_markdown(self.session.name())
+    }
+
+    pub fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.preferences.preview = !self.preferences.preview;
+        self.last_preview_block = None;
+        self.remember();
+        cx.notify();
+    }
+
+    pub fn sync_preview_from_editor(&mut self) {
+        if !self.show_preview() {
+            return;
+        }
+        let max_y = f32::from(self.preview_scroll.max_offset().y);
+        if max_y <= 0.0 {
+            return;
+        }
+        let text = self.field_text(View::Editor);
+        let blocks = crate::markdown::parse(&text);
+        let top_byte = self.code.top_byte_offset();
+        let frac = crate::markdown::source_byte_to_preview_fraction(&blocks, top_byte);
+        self.preview_scroll
+            .set_offset(gpui::point(px(0.), px(-(max_y * frac))));
+    }
+
+    pub fn sync_editor_from_preview(&mut self) {
+        if !self.show_preview() {
+            return;
+        }
+        let max_y = f32::from(self.preview_scroll.max_offset().y);
+        if max_y <= 0.0 {
+            return;
+        }
+        let cur_y = -f32::from(self.preview_scroll.offset().y);
+        let frac = (cur_y / max_y).clamp(0.0, 1.0);
+        let text = self.field_text(View::Editor);
+        let blocks = crate::markdown::parse(&text);
+        let byte = crate::markdown::preview_fraction_to_source_byte(&blocks, frac);
+        self.code.scroll_to_byte(byte);
+    }
+
+    pub fn jump_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let snap = self.session.snapshot();
+        let at = snap.snap(offset.min(snap.bytes()), bd_editor::Bias::Left);
+        self.switch(View::Editor, cx);
+        self.session.selection = bd_editor::document::Selection::at(at);
+        self.code.follow = true;
+        cx.notify();
+    }
+
+    pub fn persist_active(&mut self) {
+        if self.session.source.is_none() {
+            return;
+        }
+        if let Some(store) = &self.store
+            && self.session.persist(store).is_ok()
+            && let Ok(list) = store.list()
+        {
+            self.saved_activities = list;
+        }
+    }
+
+    pub fn cycle_agent_setting(&mut self, field: &'static str, cx: &mut Context<Self>) {
+        let next = |current: &str, choices: &[&str]| -> String {
+            let idx = choices.iter().position(|c| *c == current).unwrap_or(0);
+            choices[(idx + 1) % choices.len()].to_owned()
+        };
+        match field {
+            "model" => {
+                self.preferences.model = next(
+                    &self.preferences.model,
+                    &[
+                        "Local (offline)",
+                        "Loopback · primary",
+                        "Loopback · fast worker",
+                    ],
+                );
+            }
+            "context" => {
+                self.preferences.context_scope = next(
+                    &self.preferences.context_scope,
+                    &["Active draft", "Workspace (synweft)", "Selection only"],
+                );
+            }
+            "tools" => {
+                self.preferences.tools_mode = next(
+                    &self.preferences.tools_mode,
+                    &["Read · Diff · Git", "Read only", "Disabled"],
+                );
+            }
+            "permission" => {
+                self.preferences.permission = next(
+                    &self.preferences.permission,
+                    &["Review before apply", "Ask every action", "Read only"],
+                );
+            }
+            "voice" => {
+                self.preferences.voice_mode = next(
+                    &self.preferences.voice_mode,
+                    &["Push to talk (ready)", "Muted", "Continuous (planned)"],
+                );
+            }
+            _ => return,
+        }
+        self.remember();
+        cx.notify();
+    }
+
+    pub fn trigger_voice(&mut self, cx: &mut Context<Self>) {
+        let _ = self.session.discuss();
+        self.notice = Some("Voice anchor captured · Connect a speech backend to dictate");
+        cx.notify();
+    }
+
+    pub fn switch(&mut self, view: View, cx: &mut Context<Self>) {
+        if view == View::Git {
+            self.toggle(Panel::Bottom, cx);
+            return;
+        }
+
+        self.dragging = false;
+        self.composition = None;
+        if view == View::Menu {
+            if self.view == View::Menu {
+                self.view = self.menu.origin;
+            } else {
+                self.menu = crate::plugins::menu::Menu::new(self.view);
+                self.view = view;
+            }
+        } else {
+            self.view = view;
+        }
+        match self.view {
+            View::Chat if (self.transition_target - 1.0).abs() > f32::EPSILON => {
+                self.transition_from = self.chat_t;
+                self.transition_target = 1.0;
+                self.transition_started = Some(std::time::Instant::now());
+            }
+            View::Editor | View::Dock if self.transition_target.abs() > f32::EPSILON => {
+                self.transition_from = self.chat_t;
+                self.transition_target = 0.0;
+                self.transition_started = Some(std::time::Instant::now());
+            }
+            _ => {}
+        }
+        self.notice = None;
+        cx.notify();
+    }
+
+    pub fn discuss(&mut self, cx: &mut Context<Self>) {
+        match self.session.discuss() {
+            Ok(()) => self.switch(
+                if self.widths().1 > 0. {
+                    View::Dock
+                } else {
+                    View::Chat
+                },
+                cx,
+            ),
+            Err(error) => {
+                self.notice = Some(error);
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn jump(&mut self, id: u64, cx: &mut Context<Self>) {
+        if id == 1 && self.session.source.is_some() {
+            self.switch(View::Editor, cx);
+            return;
+        }
+        if let Some(range) = self.session.location(id) {
+            self.switch(View::Editor, cx);
+            self.session.selection = bd_editor::document::Selection {
+                anchor: range.start,
+                head: range.end,
+            };
+            self.code.follow = true;
+            if id != 1 && range.is_empty() {
+                self.notice = Some("Passage removed · Showing its former position");
+            }
+        } else {
+            self.notice = Some("Location unavailable");
+        }
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = &event.keystroke;
+        let command = key.modifiers.control || key.modifiers.platform;
+        if self.closing {
+            if command && key.modifiers.shift && key.key == "q" {
+                self.confirm_discard(cx);
+            } else if key.key == "escape" {
+                self.closing = false;
+                cx.notify();
+            } else if command && key.key == "s" {
+                self.closing = false;
+                self.save_copy(cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if key.key == "f11" {
+            self.focus_mode(cx);
+            return;
+        }
+        if command {
+            match key.key.as_str() {
+                "b" => {
+                    self.toggle(
+                        if key.modifiers.alt {
+                            Panel::Right
+                        } else {
+                            Panel::Left
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                "o" => {
+                    self.choose_path(key.modifiers.shift, cx);
+                    return;
+                }
+                "w" => {
+                    self.close_tab(cx);
+                    return;
+                }
+                "tab" => {
+                    self.next_tab(key.modifiers.shift, cx);
+                    return;
+                }
+                "=" | "+" | "-" | "0" => {
+                    self.zoom(match key.key.as_str() {
+                        "-" => -1.,
+                        "0" => 0.,
+                        _ => 1.,
+                    });
+                    self.remember();
+                    cx.notify();
+                    return;
+                }
+                "m" if key.modifiers.shift => {
+                    self.toggle_preview(cx);
+                    return;
+                }
+                "d" if matches!(self.view, View::Chat | View::Dock) && key.modifiers.shift => {
+                    self.session.detach();
+                    cx.notify();
+                    return;
+                }
+                _ => {}
+            }
+            if key.key == "s" {
+                self.save_copy(cx);
+                return;
+            }
+            if key.key == "q" {
+                if self.can_close(cx) {
+                    cx.quit();
+                }
+                return;
+            }
+            if let Some(plugin) = views().find(|plugin| key.key == plugin.shortcut) {
+                self.switch(plugin.view, cx);
+                return;
+            }
+            if self.view == View::Editor && key.key == "l" {
+                self.discuss(cx);
+                return;
+            }
+            if matches!(self.view, View::Chat | View::Dock) && key.key == "j" {
+                self.jump(self.session.latest(), cx);
+                return;
+            }
+        }
+        if key.key == "escape" {
+            if self.composition.take().is_some() {
+                window.notify_text_input_changed(&self.focus);
+                cx.notify();
+            } else if self.view == View::Menu {
+                self.switch(self.menu.origin, cx);
+            } else if self.view == View::Editor {
+                self.bindings.press(
+                    "escape",
+                    &self.session.snapshot(),
+                    &mut self.session.selection,
+                );
+                self.session.selection.anchor = self.session.selection.head;
+                cx.notify();
+            } else {
+                self.switch(View::Editor, cx);
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(
+            self.view,
+            View::Editor | View::Chat | View::Dock | View::Menu
+        ) {
+            if self.composition.is_some() {
+                return;
+            }
+            match self.edit_key(key, cx) {
+                Ok(false) => return,
+                Ok(true) => self.notice = None,
+                Err(error) => self.notice = Some(error),
+            }
+            cx.stop_propagation();
+            window.notify_text_input_changed(&self.focus);
+        } else {
+            self.notice = (self.view.plugin().input)(self, key).err();
+        }
+        cx.notify();
+    }
+}
+
+pub(crate) fn mark() -> impl IntoElement {
+    gpui::canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            for (offset, role) in [(0., Role::Accent), (6., Role::Success)] {
+                let mut path = gpui::PathBuilder::stroke(px(2.4));
+                let at = |left, top: f32| bounds.origin + gpui::point(px(left), px(top + offset));
+                path.move_to(at(1., 12.));
+                path.line_to(at(8., 3.));
+                path.line_to(at(16., 12.));
+                path.line_to(at(23., 3.));
+                if let Ok(path) = path.build() {
+                    window.paint_path(path, color(role));
+                }
+            }
+        },
+    )
+    .w(px(24.))
+    .h(px(22.))
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.width = window.viewport_size().width.into();
+        self.height = window.viewport_size().height.into();
+        if self.view == View::Dock && self.widths().1 == 0. {
+            self.view = View::Chat;
+        }
+        if let Some(started) = self.transition_started {
+            let p = (started.elapsed().as_secs_f32() / 0.24).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                self.chat_t = self.transition_target;
+                self.transition_started = None;
+            } else {
+                let eased = 1.0 - (1.0 - p).powi(3);
+                self.chat_t =
+                    self.transition_from + (self.transition_target - self.transition_from) * eased;
+                cx.on_next_frame(window, |_, _, cx| cx.notify());
+            }
+        }
+        if self.show_preview() {
+            let text = self.field_text(View::Editor);
+            let blocks = crate::markdown::parse(&text);
+            let active_block = crate::markdown::active_block(&blocks, self.session.selection.head);
+            if active_block != self.last_preview_block {
+                self.last_preview_block = active_block;
+                if self.code.follow {
+                    let max_y = f32::from(self.preview_scroll.max_offset().y);
+                    if max_y > 0.0 {
+                        let frac = crate::markdown::source_byte_to_preview_fraction(
+                            &blocks,
+                            self.session.selection.head,
+                        );
+                        self.preview_scroll
+                            .set_offset(gpui::point(px(0.), px(-(max_y * frac))));
+                    }
+                }
+            }
+        }
+        let wide = self.width >= 840.;
+        let active = self.view.plugin();
+        let header = self.titlebar(window, cx);
+        let footer = self.statusbar(cx);
+        if self.title != self.session.name() {
+            self.title = self.session.name().to_owned();
+            window.set_window_title(&format!("Synweft · {}", self.title));
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family("Noto Sans")
+            .text_size(px(15.))
+            .line_height(px(24.))
+            .bg(color(Role::Panel))
+            .text_color(color(Role::Body))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_mouse_move(cx.listener(Self::resize_panel))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|host, _, _, cx| host.end_resize(cx)),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|host, _, _, cx| host.end_resize(cx)),
+            )
+            .when(self.closing, |root| root.child(self.close_view(cx)))
+            .when(!self.closing, |root| {
+                root.child(header)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .bg(bd_gui::canvas_bg())
+                            .child(
+                                if matches!(self.view, View::Editor | View::Dock | View::Chat) {
+                                    crate::plugins::editor::render_morph(self, wide, cx)
+                                } else {
+                                    (active.render)(self, wide, cx)
+                                },
+                            ),
+                    )
+                    .child(footer)
+            })
+            .children(bd_gui::resize_grips(window))
+    }
+}
+
+/// Exercise a real compositor without activating a window or injecting desktop input.
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires a Wayland compositor with layer shell and no DISPLAY"]
+fn wayland_background() {
+    use gpui::{
+        EntityInputHandler, WindowKind,
+        layer_shell::{KeyboardInteractivity, Layer, LayerShellOptions},
+    };
+    assert!(std::env::var_os("DISPLAY").is_none());
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_some());
+    let passed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let result = passed.clone();
+    bd_gui::application().run(move |cx| {
+        let mut options = bd_gui::client_window(cx);
+        options.focus = false;
+        options.kind = WindowKind::LayerShell(LayerShellOptions {
+            namespace: "synweft-test".into(),
+            layer: Layer::Background,
+            keyboard_interactivity: KeyboardInteractivity::None,
+            ..Default::default()
+        });
+        let opening = cx.open_window(options, |window, cx| {
+            Workspace::open(Session::sample().unwrap(), None, window, cx)
+        });
+        cx.spawn(async move |cx| {
+            let handle = opening.await.unwrap();
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(450))
+                .await;
+            handle
+                .update(cx, |host, window, cx| {
+                    host.preferences = Settings::default();
+                    host.reset_keys();
+                    let at = host.code.bounds(3..3).expect("editor painted").origin;
+                    assert_eq!(host.code.hit(at), Some(3));
+                    host.replace_and_mark_text_in_range(Some(3..11), "か", None, window, cx);
+                    assert!(!host.session.stale());
+                    host.replace_and_mark_text_in_range(None, "かな", Some(2..2), window, cx);
+                    assert!(host.text().starts_with("fn かな("));
+                    host.replace_text_in_range(None, "仮名", window, cx);
+                    assert!(host.session.stale());
+                    assert!(host.text().starts_with("fn 仮名("));
+                    host.session.undo(false).unwrap();
+                    assert!(host.text().starts_with("fn greeting("));
+                    host.replace_and_mark_text_in_range(Some(3..11), "🐉", None, window, cx);
+                    host.replace_text_in_range(Some(3..5), "", window, cx);
+                    assert!(host.text().starts_with("fn greeting("));
+                    let draft = host.text();
+                    host.switch(View::Dock, cx);
+                    host.replace_text_in_range(None, "dhjkl", window, cx);
+                    assert_eq!(host.text(), "dhjkl");
+                    host.switch(View::Chat, cx);
+                    assert_eq!(host.text(), "dhjkl");
+                    let dir = tempfile::tempdir().unwrap();
+                    let other = dir.path().join("other.txt");
+                    std::fs::write(&other, "another draft").unwrap();
+                    host.open_path(&other, false, cx);
+                    assert_eq!(host.text(), "another draft");
+                    assert!(host.parked_dirty());
+                    host.next_tab(true, cx);
+                    assert_eq!(host.text(), draft);
+                    assert_eq!(host.session.composer, "dhjkl");
+                    host.post().unwrap();
+                    assert!(host.session.has_notes());
+                    result.set(true);
+                })
+                .unwrap();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    assert!(passed.get());
+}

@@ -1,0 +1,542 @@
+//! Shared conversation view: compact right-hand assistant in Editor focus and
+//! expanded 3-column Conversation focus sharing the exact same live state.
+use super::*;
+use bd_collaboration::{Contribution, Participant};
+use bd_gui::{Role, badge, button, card, color, pill, row, section_label};
+use gpui::{div, prelude::*, px};
+
+pub(super) const PLUGIN: Plugin = Plugin {
+    view: View::Chat,
+    title: "Chat",
+    shortcut: "2",
+    hint: "Enter   Post      ·      Shift Enter   New line      ·      Ctrl J   Jump to passage      ·      Esc   Draft",
+    input: |_, _| Ok(()),
+    render,
+};
+
+fn reference(host: &Workspace, id: u64, cx: &mut Context<Workspace>) -> Div {
+    let title = host.session.reference(id).unwrap_or_default();
+    div().child(
+        div()
+            .id(("passage", id as usize))
+            .role(gpui::Role::Button)
+            .aria_label(format!("Return to {title}"))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(color(Role::Accent))
+            .truncate()
+            .hover(|s| s.underline())
+            .child(title)
+            .on_click(cx.listener(move |host, _, _, cx| host.jump(id, cx))),
+    )
+}
+
+fn document_attachment_card(host: &Workspace, cx: &mut Context<Workspace>) -> gpui::Stateful<Div> {
+    let snap = host.session.snapshot();
+    let kind = if crate::markdown::is_markdown(host.session.name()) {
+        "Markdown"
+    } else if host.session.name().ends_with(".rs") {
+        "Rust"
+    } else {
+        "Text"
+    };
+    let size_label = if snap.bytes() >= 1024 {
+        format!("{:.1} KB", snap.bytes() as f64 / 1024.0)
+    } else {
+        format!("{} B", snap.bytes())
+    };
+    div()
+        .id("doc-context-card")
+        .role(gpui::Role::Button)
+        .aria_label("Open active document in editor")
+        .cursor_pointer()
+        .rounded_lg()
+        .border_1()
+        .border_color(color(Role::Border))
+        .bg(color(Role::Raised))
+        .px_3()
+        .py_2()
+        .hover(|d| d.bg(color(Role::Hover)))
+        .on_click(cx.listener(|host, _, _, cx| host.switch(View::Editor, cx)))
+        .child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(color(Role::Body))
+                                .truncate()
+                                .child(host.session.name().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(color(Role::Muted))
+                                .child(format!("{kind} · {size_label} · {} lines", snap.lines())),
+                        ),
+                )
+                .child(badge("In context", true)),
+        )
+}
+
+pub(super) fn thread(host: &Workspace, compact: bool, cx: &mut Context<Workspace>) -> Div {
+    let journal = &host.session.journal;
+    let label = match host.session.decision {
+        Some(true) => "Applied · View review",
+        Some(false) => "Declined · View review",
+        None if host.session.stale() => "Expired · View review",
+        None => "Review suggestion  →",
+    };
+    let mut messages = div()
+        .id("posts")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&host.chat_scroll);
+
+    if !compact {
+        messages = messages.child(div().mb_4().child(document_attachment_card(host, cx)));
+    }
+
+    for event in journal.since(journal.floor()).unwrap_or_default() {
+        if let Contribution::Message { text, target } = &event.content {
+            let human = matches!(event.author, Participant::Person(_));
+            let (name, role) = if human {
+                ("You", Role::Body)
+            } else {
+                ("✦  Assistant", Role::Accent)
+            };
+            let post =
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .mb_4()
+                    .rounded_xl()
+                    .border_1()
+                    .px_4()
+                    .py_3()
+                    .when(human, |post| {
+                        post.ml_6()
+                            .bg(color(Role::Focus))
+                            .border_color(color(Role::Border))
+                    })
+                    .when(!human, |post| {
+                        post.mr_2()
+                            .bg(color(Role::Raised))
+                            .border_color(color(Role::Border))
+                    })
+                    .child(div().text_size(px(12.)).text_color(color(role)).child(name))
+                    .when_some(target.filter(|id| *id > 1), |post, id| {
+                        post.child(reference(host, id, cx))
+                    })
+                    .child(
+                        div()
+                            .text_size(px(host.preferences.font_size.min(15.)))
+                            .line_height(px(host.preferences.font_size.min(15.) + 7.))
+                            .child(text.clone()),
+                    )
+                    .when(!human, |post| {
+                        post.child(row().pt_1().child(
+                            button("review-message", label, true).on_click(
+                                cx.listener(|host, _, _, cx| host.switch(View::Review, cx)),
+                            ),
+                        ))
+                    });
+            messages = messages.child(post);
+        }
+    }
+    if journal.head() == journal.floor() {
+        messages = messages.child(
+            div()
+                .text_size(px(13.))
+                .text_color(color(Role::Muted))
+                .pt_4()
+                .child(
+                    "Select a passage in the draft and press Ctrl L to discuss it here, or write a note below.",
+                ),
+        );
+    }
+
+    let field = if compact { View::Dock } else { View::Chat };
+    let active = host.view == field;
+    let entry = crate::surface::field(host, field, cx).h(px(if compact { 52. } else { 72. }));
+    let mic = crate::chrome::icon("mic", "Voice anchor (push to talk)", false)
+        .on_click(cx.listener(|host, _, _, cx| host.trigger_voice(cx)));
+
+    let composer = div()
+        .id("composer")
+        .rounded_xl()
+        .border_1()
+        .border_color(color(if active { Role::Accent } else { Role::Border }))
+        .bg(color(Role::Raised))
+        .px_3()
+        .py_2()
+        .cursor_text()
+        .flex_none()
+        .when(host.session.latest() == 0, |field| {
+            field.child(
+                row()
+                    .mb_2()
+                    .child(reference(host, 0, cx).flex_1().min_w_0())
+                    .child(button("detach", "Detach", false).on_click(cx.listener(
+                        |host, _, _, cx| {
+                            host.session.detach();
+                            cx.notify();
+                        },
+                    ))),
+            )
+        })
+        .child(entry)
+        .child(
+            row()
+                .pt_1()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(color(Role::Muted))
+                        .child(if host.session.source.is_some() && host.store.is_some() {
+                            "Saved to local activity store"
+                        } else {
+                            "Local to this session"
+                        }),
+                )
+                .child(row().gap_1().child(mic).child(
+                    crate::chrome::icon("send", "Post note   Enter", true).on_click(cx.listener(
+                        move |host, _, _, cx| {
+                            if host.composition.is_none() {
+                                host.switch(field, cx);
+                                host.notice = host.post().err();
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )),
+        );
+
+    let header = if compact {
+        row()
+            .text_size(px(13.))
+            .justify_between()
+            .child(
+                row()
+                    .gap_2()
+                    .child(div().text_color(color(Role::Accent)).child("✦"))
+                    .child("AI · Assistant"),
+            )
+            .child(
+                crate::chrome::icon("enlarge", "Expand conversation   Ctrl 2", false)
+                    .on_click(cx.listener(|host, _, _, cx| host.switch(View::Chat, cx))),
+            )
+    } else {
+        row()
+            .text_size(px(15.))
+            .justify_between()
+            .pb_2()
+            .border_b_1()
+            .border_color(color(Role::Border))
+            .child(
+                row()
+                    .gap_2()
+                    .child(div().truncate().child(host.session.name().to_owned()))
+                    .child(badge("Same activity", false)),
+            )
+            .child(
+                pill("return-editor", "← Return to editor", false)
+                    .on_click(cx.listener(|host, _, _, cx| host.switch(View::Editor, cx))),
+            )
+    };
+
+    let expand_bar = compact.then(|| {
+        div()
+            .id("expand-conversation-btn")
+            .role(gpui::Role::Button)
+            .aria_label("Expand conversation")
+            .flex_none()
+            .w_full()
+            .py(px(6.))
+            .rounded_lg()
+            .border_1()
+            .border_color(color(Role::Border))
+            .bg(color(Role::Raised))
+            .cursor_pointer()
+            .flex()
+            .justify_center()
+            .items_center()
+            .text_size(px(12.))
+            .text_color(color(Role::Body))
+            .hover(|d| d.bg(color(Role::Hover)))
+            .child("↗  Expand conversation")
+            .on_click(cx.listener(|host, _, _, cx| host.switch(View::Chat, cx)))
+    });
+
+    div()
+        .size_full()
+        .flex()
+        .flex_col()
+        .p(px(if compact { 12. } else { 20. }))
+        .gap_3()
+        .child(header)
+        .child(messages)
+        .children(expand_bar)
+        .child(composer)
+}
+
+pub(super) fn conversations_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Div {
+    let tabs = host.space.tab_summaries(&host.session);
+    let mut list = div()
+        .id("conversation-list")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_1();
+
+    for (index, title, count, active) in tabs {
+        list = list.child(
+            div()
+                .id(("conv-tab", index))
+                .role(gpui::Role::Button)
+                .aria_selected(active)
+                .cursor_pointer()
+                .rounded_lg()
+                .px_3()
+                .py_2()
+                .when(active, |d| {
+                    d.bg(color(Role::Focus))
+                        .border_1()
+                        .border_color(color(Role::Border))
+                })
+                .when(!active, |d| d.hover(|h| h.bg(color(Role::Hover))))
+                .on_click(cx.listener(move |host, _, _, cx| {
+                    host.switch_to_tab(index, true, cx);
+                }))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(color(Role::Body))
+                        .truncate()
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(color(Role::Muted))
+                        .child(if count == 1 {
+                            "1 message · Open".into()
+                        } else {
+                            format!("{count} messages · Open")
+                        }),
+                ),
+        );
+    }
+
+    if !host.saved_activities.is_empty() {
+        list = list.child(div().pt_3().pb_1().child(section_label("Saved activities")));
+        for summary in host.saved_activities.iter().take(12) {
+            list = list.child(
+                div()
+                    .rounded_lg()
+                    .px_3()
+                    .py_2()
+                    .bg(color(Role::Raised))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(color(Role::Body))
+                            .truncate()
+                            .child(summary.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(color(Role::Muted))
+                            .child(format!("{} notes", summary.message_count)),
+                    ),
+            );
+        }
+    }
+
+    div()
+        .w(px(236.))
+        .flex_none()
+        .h_full()
+        .bg(color(Role::Panel))
+        .border_r_1()
+        .border_color(color(Role::Border))
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            row()
+                .justify_between()
+                .child(div().text_size(px(14.)).child("Conversations"))
+                .child(
+                    crate::chrome::icon("open", "Open file into new activity   Ctrl O", false)
+                        .on_click(cx.listener(|h, _, _, cx| h.choose_path(false, cx))),
+                ),
+        )
+        .child(list)
+}
+
+fn agent_setting_row(
+    id: &'static str,
+    label: &'static str,
+    value: &str,
+    field: &'static str,
+    cx: &mut Context<Workspace>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(section_label(label))
+        .child(
+            div()
+                .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(format!("Change {label}"))
+                .cursor_pointer()
+                .rounded_lg()
+                .border_1()
+                .border_color(color(Role::Border))
+                .bg(color(Role::Raised))
+                .px_3()
+                .py_2()
+                .hover(|d| d.bg(color(Role::Hover)))
+                .on_click(cx.listener(move |host, _, _, cx| {
+                    host.cycle_agent_setting(field, cx);
+                }))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .text_color(color(Role::Body))
+                                .truncate()
+                                .child(value.to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(color(Role::Muted))
+                                .child("▾"),
+                        ),
+                ),
+        )
+}
+
+pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Div {
+    let active_context = host.session.window.active();
+    let mut context_card = card().p_3().flex().flex_col().gap_2().child(
+        row()
+            .justify_between()
+            .child(section_label("Revolving context"))
+            .child(badge(format!("{} items", active_context.len()), false)),
+    );
+    for item in active_context.into_iter().take(5) {
+        context_card = context_card.child(
+            row()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(color(Role::Body))
+                        .truncate()
+                        .child(item.label.clone()),
+                )
+                .when(item.pinned, |d| d.child(badge("Pinned", true))),
+        );
+    }
+
+    div()
+        .w(px(276.))
+        .flex_none()
+        .h_full()
+        .bg(color(Role::Panel))
+        .border_l_1()
+        .border_color(color(Role::Border))
+        .p_4()
+        .flex()
+        .flex_col()
+        .gap_4()
+        .child(
+            row()
+                .gap_2()
+                .child(div().text_color(color(Role::Accent)).child("✦"))
+                .child(div().text_size(px(14.)).child("Agent")),
+        )
+        .child(agent_setting_row(
+            "agent-model",
+            "Model",
+            &host.preferences.model,
+            "model",
+            cx,
+        ))
+        .child(agent_setting_row(
+            "agent-context",
+            "Context",
+            &host.preferences.context_scope,
+            "context",
+            cx,
+        ))
+        .child(agent_setting_row(
+            "agent-tools",
+            "Tools",
+            &host.preferences.tools_mode,
+            "tools",
+            cx,
+        ))
+        .child(agent_setting_row(
+            "agent-permission",
+            "Permission",
+            &host.preferences.permission,
+            "permission",
+            cx,
+        ))
+        .child(agent_setting_row(
+            "agent-voice",
+            "Voice",
+            &host.preferences.voice_mode,
+            "voice",
+            cx,
+        ))
+        .child(context_card)
+}
+
+fn render(host: &Workspace, wide: bool, cx: &mut Context<Workspace>) -> Div {
+    div()
+        .size_full()
+        .flex()
+        .when(!host.quiet, |d| d.child(host.rail(cx)))
+        .when(wide && !host.quiet, |d| {
+            d.child(conversations_sidebar(host, cx))
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .size_full()
+                        .max_w(px(760.))
+                        .child(thread(host, false, cx)),
+                ),
+        )
+        .when(host.width >= 1040. && !host.quiet, |d| {
+            d.child(agent_sidebar(host, cx))
+        })
+}
