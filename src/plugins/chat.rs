@@ -400,25 +400,59 @@ pub(super) fn conversations_sidebar(host: &Workspace, cx: &mut Context<Workspace
 
     if !host.saved_activities.is_empty() {
         list = list.child(div().pt_3().pb_1().child(section_label("Saved activities")));
-        for summary in host.saved_activities.iter().take(12) {
+        for (si, summary) in host.saved_activities.iter().take(12).enumerate() {
+            let act_id = summary.activity;
             list = list.child(
-                div()
+                row()
+                    .gap_1()
                     .rounded_lg()
-                    .px_3()
-                    .py_2()
+                    .px_2()
+                    .py(px(5.))
                     .bg(color(Role::Raised))
+                    .hover(|d| d.bg(color(Role::Hover)))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(color(Role::Body))
-                            .truncate()
-                            .child(summary.title.clone()),
+                            .id(("saved-act", si))
+                            .flex_1()
+                            .min_w_0()
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |host, _, _, cx| {
+                                host.open_saved_activity(act_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(color(Role::Body))
+                                    .truncate()
+                                    .child(summary.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(color(Role::Muted))
+                                    .child(format!(
+                                        "{} notes · Click to reopen",
+                                        summary.message_count
+                                    )),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(color(Role::Muted))
-                            .child(format!("{} notes", summary.message_count)),
+                            .id(("merge-act", si))
+                            .role(gpui::Role::Button)
+                            .cursor_pointer()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded_sm()
+                            .bg(color(Role::Focus))
+                            .text_size(px(10.5))
+                            .text_color(color(Role::Accent))
+                            .hover(|d| d.bg(color(Role::Hover)))
+                            .child("+ Merge")
+                            .on_click(cx.listener(move |host, _, _, cx| {
+                                host.merge_saved_window(act_id, cx);
+                            })),
                     ),
             );
         }
@@ -468,7 +502,7 @@ fn agent_setting_row(
         )
 }
 
-pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Div {
+pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> gpui::Stateful<Div> {
     let active_context = host.session.window.active();
     let mut context_card = card().p_3().flex().flex_col().gap_2().child(
         row()
@@ -491,6 +525,62 @@ pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Di
         );
     }
 
+    let (packet_bytes, packet_turns, packet_text) = host.context_packet_preview();
+    let budget_ratio = (packet_bytes as f32 / 16_384.0).clamp(0.0, 1.0);
+    let packet_card = card()
+        .p_3()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            row()
+                .justify_between()
+                .child(section_label("Next turn packet"))
+                .child(badge(
+                    format!(
+                        "{:.1} KiB · {} turns",
+                        packet_bytes as f32 / 1024.0,
+                        packet_turns
+                    ),
+                    false,
+                )),
+        )
+        .child(bd_gui::progress_bar(budget_ratio, Role::Accent))
+        .child(
+            div()
+                .id("toggle-inspect-packet")
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .text_size(px(11.))
+                .text_color(color(Role::Accent))
+                .hover(|d| d.underline())
+                .child(if host.inspect_context {
+                    "Hide exact evidence packet"
+                } else {
+                    "Inspect exact evidence packet"
+                })
+                .on_click(cx.listener(|host, _, _, cx| {
+                    host.inspect_context = !host.inspect_context;
+                    cx.notify();
+                })),
+        )
+        .when(host.inspect_context, |d| {
+            let preview: String = packet_text.chars().take(600).collect();
+            d.child(
+                div()
+                    .rounded_md()
+                    .bg(bd_gui::canvas_bg())
+                    .border_1()
+                    .border_color(color(Role::Border))
+                    .p_2()
+                    .font_family("Noto Sans Mono")
+                    .text_size(px(10.5))
+                    .line_height(px(15.))
+                    .text_color(color(Role::Muted))
+                    .child(preview),
+            )
+        });
+
     div()
         .w(px(276.))
         .flex_none()
@@ -501,7 +591,9 @@ pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Di
         .p_4()
         .flex()
         .flex_col()
-        .gap_4()
+        .gap_3()
+        .id("agent-sidebar-scroll")
+        .overflow_y_scroll()
         .child(
             row()
                 .gap_2()
@@ -570,6 +662,7 @@ pub(super) fn agent_sidebar(host: &Workspace, cx: &mut Context<Workspace>) -> Di
             cx,
         ))
         .child(context_card)
+        .child(packet_card)
 }
 
 fn render(host: &Workspace, wide: bool, cx: &mut Context<Workspace>) -> Div {

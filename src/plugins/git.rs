@@ -21,9 +21,11 @@ pub(crate) struct GitState {
     pub root: PathBuf,
     pub snapshot: RepoSnapshot,
     pub selected_file: usize,
+    pub selected_commit: Option<usize>,
     pub staged_diff: bool,
     pub in_place: bool,
     pub current_diff: Option<FileDiff>,
+    pub commit_diffs: Vec<FileDiff>,
     pub commit_draft: String,
     pub editing_commit: bool,
     pub diff_scroll: ScrollHandle,
@@ -41,9 +43,11 @@ impl GitState {
             root: canonical,
             snapshot,
             selected_file: 0,
+            selected_commit: None,
             staged_diff: false,
             in_place: true,
             current_diff: None,
+            commit_diffs: Vec::new(),
             commit_draft: String::new(),
             editing_commit: false,
             diff_scroll: ScrollHandle::new(),
@@ -74,8 +78,17 @@ impl GitState {
         Ok(())
     }
 
-    /// Recompute the in-place `FileDiff` for the currently selected file.
+    /// Recompute the in-place `FileDiff` for the currently selected file or commit.
     pub fn reload_diff(&mut self) {
+        if let Some(ci) = self.selected_commit {
+            self.commit_diffs = self
+                .snapshot
+                .commits
+                .get(ci)
+                .and_then(|c| bd_git::diff_commit(&self.root, &c.id, 3).ok())
+                .unwrap_or_default();
+            return;
+        }
         let Some(entry) = self.snapshot.files.get(self.selected_file) else {
             self.current_diff = None;
             return;
@@ -474,27 +487,40 @@ fn render_git_sidebar(_host: &Workspace, git: &GitState, cx: &mut Context<Worksp
     }
 
     let mut commits = div().flex().flex_col().gap_1();
-    for commit in git.snapshot.commits.iter().take(12) {
+    for (ci, commit) in git.snapshot.commits.iter().take(12).enumerate() {
+        let selected = git.selected_commit == Some(ci);
         commits = commits.child(
-            row()
-                .gap_2()
-                .py(px(2.))
+            div()
+                .id(("git-commit-row", ci))
+                .cursor_pointer()
+                .rounded_md()
+                .px_2()
+                .py(px(3.))
+                .when(selected, |d| d.bg(color(Role::Focus)))
+                .when(!selected, |d| d.hover(|h| h.bg(color(Role::Hover))))
+                .on_click(cx.listener(move |host, _, _, cx| {
+                    host.git_select_commit(ci, cx);
+                }))
                 .child(
-                    div()
-                        .flex_none()
-                        .font_family("Noto Sans Mono")
-                        .text_size(px(11.))
-                        .text_color(color(Role::Accent))
-                        .child(commit.short_id.clone()),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(color(Role::Body))
-                        .child(commit.summary.clone()),
+                    row()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_none()
+                                .font_family("Noto Sans Mono")
+                                .text_size(px(11.))
+                                .text_color(color(Role::Accent))
+                                .child(commit.short_id.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(color(Role::Body))
+                                .child(commit.summary.clone()),
+                        ),
                 ),
         );
     }
@@ -692,21 +718,33 @@ fn render_diff_pane(git: &GitState, cx: &mut Context<Workspace>) -> Div {
             );
         }
         Some(diff) => {
-            for hunk in &diff.hunks {
+            let can_stage_hunk = !git.staged_diff && git.selected_commit.is_none();
+            for (hunk_idx, hunk) in diff.hunks.iter().enumerate() {
                 body = body.child(
-                    div()
+                    row()
                         .mt_2()
                         .mb_1()
                         .px_2()
                         .py(px(2.))
+                        .justify_between()
                         .rounded_sm()
                         .bg(color(Role::Raised))
-                        .text_size(px(12.))
-                        .text_color(color(Role::Accent))
-                        .child(format!(
-                            "@@ -{},{} +{},{} @@",
-                            hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
-                        )),
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(color(Role::Accent))
+                                .child(format!(
+                                    "@@ -{},{} +{},{} @@",
+                                    hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+                                )),
+                        )
+                        .when(can_stage_hunk, |d| {
+                            d.child(button("stage-hunk", "Stage hunk", false).on_click(
+                                cx.listener(move |host, _, _, cx| {
+                                    host.git_stage_hunk(hunk_idx, cx)
+                                }),
+                            ))
+                        }),
                 );
                 let lines = if git.in_place {
                     hunk.lines.clone()

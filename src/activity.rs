@@ -406,6 +406,37 @@ impl Session {
         Ok(())
     }
 
+    /// Restore journal, revolving CRDT context window, and anchored passages
+    /// from a persisted `ActivityRecord` onto this session's replica.
+    pub fn restore_activity(&mut self, record: &ActivityRecord) -> Result<(), &'static str> {
+        let journal = record
+            .restore_journal()
+            .map_err(|_| "Saved journal is invalid")?;
+        let snap = self.snapshot();
+        let bytes = snap.bytes();
+        let mut passages = Vec::with_capacity(record.passages.len());
+        for saved in &record.passages {
+            let s = snap.snap(saved.start.min(bytes), Bias::Left);
+            let e = snap.snap(saved.end.min(bytes), Bias::Right);
+            if let (Ok(start), Ok(end)) = (
+                self.replica.anchor(s, Bias::Right),
+                self.replica.anchor(e.max(s), Bias::Left),
+            ) {
+                passages.push(Passage {
+                    start,
+                    end,
+                    quote: saved.quote.clone(),
+                });
+            }
+        }
+        self.activity_id = record.activity;
+        self.journal = journal;
+        self.window = record.window.clone();
+        self.passages = passages;
+        self.posted = self.journal.head() != self.journal.floor();
+        Ok(())
+    }
+
     /// Persist this activity's journal, causal context window, and anchored passages to `store`.
     pub fn persist(&self, store: &Store) -> Result<(), &'static str> {
         let now_ms = std::time::SystemTime::now()

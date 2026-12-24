@@ -173,7 +173,20 @@ impl Workspace {
                 return;
             }
             match Session::import(&path) {
-                Ok(session) => {
+                Ok(mut session) => {
+                    if let Some(st) = &self.store {
+                        let path_str = path.to_string_lossy();
+                        if let Some(matched) = self
+                            .saved_activities
+                            .iter()
+                            .find(|a| a.document_path.as_deref() == Some(path_str.as_ref()))
+                            && let Ok(Some(record)) = st.load(matched.activity)
+                        {
+                            let _ = session.restore_activity(&record);
+                        } else if let Ok(id) = st.allocate_activity() {
+                            session.activity_id = id;
+                        }
+                    }
                     let i = self.space.tabs.len();
                     self.space.tabs.push(Some(Tab {
                         session,

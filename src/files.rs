@@ -15,6 +15,16 @@ pub(crate) struct Source {
     pub path: PathBuf,
     directory: PathBuf,
     pub crlf: bool,
+    pub original_text: String,
+}
+
+/// Outcome of an atomic in-place save attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SaveOutcome {
+    /// File was atomically updated on disk.
+    Saved,
+    /// Another program modified the file on disk since it was opened or last saved.
+    Conflict { disk_text: String },
 }
 
 pub(crate) fn read(path: &Path) -> Result<(Source, String), &'static str> {
@@ -58,9 +68,43 @@ pub(crate) fn read(path: &Path) -> Result<(Source, String), &'static str> {
             path: directory.join(name),
             directory,
             crlf,
+            original_text: text.clone(),
         },
         text,
     ))
+}
+
+/// Atomically save `text` in place to `source.path`.
+///
+/// Unless `force` is true, checks whether the on-disk file still matches
+/// `source.original_text` and returns [`SaveOutcome::Conflict`] without
+/// overwriting if another program changed the file.
+pub(crate) fn save_in_place(
+    source: &mut Source,
+    text: &str,
+    force: bool,
+) -> Result<SaveOutcome, &'static str> {
+    let (_, disk_text) = read(&source.path)?;
+    if !force && disk_text != source.original_text {
+        return Ok(SaveOutcome::Conflict { disk_text });
+    }
+    let directory = source.path.parent().ok_or("Missing destination folder")?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(directory).map_err(|_| "Cannot create temporary file")?;
+    let encoded;
+    let bytes = if source.crlf {
+        encoded = text.replace('\n', "\r\n");
+        encoded.as_bytes()
+    } else {
+        text.as_bytes()
+    };
+    temp.write_all(bytes)
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|_| "Cannot write file")?;
+    temp.persist(&source.path)
+        .map_err(|_| "Cannot replace file")?;
+    source.original_text = text.to_owned();
+    Ok(SaveOutcome::Saved)
 }
 
 fn write_copy(path: &Path, text: &str, crlf: bool) -> Result<(), &'static str> {
@@ -274,5 +318,40 @@ mod tests {
             assert!(write_copy(&link, "no", false).is_err());
             assert_eq!(fs::read(&path).unwrap(), b"source");
         }
+    }
+
+    #[test]
+    fn in_place_save_detects_external_edits_and_allows_explicit_overwrite() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("doc.md");
+        fs::write(&file, "line 1\nline 2\n").unwrap();
+        let (mut src, _) = read(&file).unwrap();
+
+        // Clean in-place save succeeds.
+        assert_eq!(
+            save_in_place(&mut src, "line 1\nline 2 edited\n", false).unwrap(),
+            SaveOutcome::Saved
+        );
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "line 1\nline 2 edited\n"
+        );
+
+        // External program modifies file on disk -> conflict returned, disk untouched.
+        fs::write(&file, "external change\n").unwrap();
+        assert_eq!(
+            save_in_place(&mut src, "my newer draft\n", false).unwrap(),
+            SaveOutcome::Conflict {
+                disk_text: "external change\n".into()
+            }
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "external change\n");
+
+        // Explicit overwrite after user review succeeds.
+        assert_eq!(
+            save_in_place(&mut src, "my newer draft\n", true).unwrap(),
+            SaveOutcome::Saved
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "my newer draft\n");
     }
 }

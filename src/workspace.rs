@@ -113,6 +113,8 @@ pub(crate) struct Workspace {
     pub drag_panel: Option<Panel>,
     pub saved: u64,
     pub saving: bool,
+    pub save_conflict: Option<String>,
+    pub inspect_context: bool,
     pub closing: bool,
     pub menu: crate::plugins::menu::Menu,
 }
@@ -140,6 +142,21 @@ impl Workspace {
                 .as_ref()
                 .and_then(|s| s.list().ok())
                 .unwrap_or_default();
+            let mut session = session;
+            if let Some(src) = &session.source
+                && let Some(st) = &store
+            {
+                let path_str = src.path.to_string_lossy();
+                if let Some(matched) = saved_activities
+                    .iter()
+                    .find(|a| a.document_path.as_deref() == Some(path_str.as_ref()))
+                    && let Ok(Some(record)) = st.load(matched.activity)
+                {
+                    let _ = session.restore_activity(&record);
+                } else if let Ok(id) = st.allocate_activity() {
+                    session.activity_id = id;
+                }
+            }
             let mut host = Workspace {
                 focus,
                 session,
@@ -178,6 +195,8 @@ impl Workspace {
                 drag_panel: None,
                 saved: 0,
                 saving: false,
+                save_conflict: None,
+                inspect_context: false,
                 closing: false,
                 menu: crate::plugins::menu::Menu::new(View::Editor),
             };
@@ -192,6 +211,156 @@ impl Workspace {
         });
         entity
     }
+    pub fn save_active(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.saving || self.closing {
+            return;
+        }
+        if self.composition.is_some() {
+            self.notice = Some("Finish composing before saving");
+            cx.notify();
+            return;
+        }
+        let Some(mut src) = self.session.source.take() else {
+            self.save_copy(cx);
+            return;
+        };
+        let snap = self.session.snapshot();
+        let revision = snap.revision();
+        let text = snap.read(0..snap.bytes()).unwrap_or_default();
+        match crate::files::save_in_place(&mut src, &text, force) {
+            Ok(crate::files::SaveOutcome::Saved) => {
+                self.session.source = Some(src);
+                self.saved = revision;
+                self.save_conflict = None;
+                self.notice = Some("Saved");
+                self.persist_active();
+                if let Some(g) = &mut self.git_state {
+                    let _ = g.refresh();
+                }
+            }
+            Ok(crate::files::SaveOutcome::Conflict { disk_text }) => {
+                self.session.source = Some(src);
+                self.save_conflict = Some(disk_text);
+                self.notice = Some("File changed on disk · Review conflict");
+            }
+            Err(err) => {
+                self.session.source = Some(src);
+                self.notice = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn reload_from_disk(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.session.source.as_ref().map(|s| s.path.clone()) else {
+            return;
+        };
+        match Session::import(&path) {
+            Ok(mut fresh) => {
+                fresh.activity_id = self.session.activity_id;
+                fresh.journal = self.session.journal.clone();
+                fresh.window = self.session.window.clone();
+                fresh.composer = self.session.composer.clone();
+                self.session = fresh;
+                self.saved = self.session.snapshot().revision();
+                self.save_conflict = None;
+                self.notice = Some("Reloaded from disk");
+            }
+            Err(err) => self.notice = Some(err),
+        }
+        cx.notify();
+    }
+
+    pub fn open_saved_activity(
+        &mut self,
+        activity: bd_collaboration::Activity,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load(activity).ok().flatten())
+        else {
+            self.notice = Some("Saved activity unavailable");
+            cx.notify();
+            return;
+        };
+        if let Some(path_str) = &record.document_path {
+            let path = std::path::PathBuf::from(path_str);
+            if path.is_file() {
+                self.open_path(&path, false, cx);
+            }
+        }
+        if let Err(err) = self.session.restore_activity(&record) {
+            self.notice = Some(err);
+        } else {
+            self.notice = Some("Restored saved activity");
+        }
+        cx.notify();
+    }
+
+    pub fn merge_saved_window(
+        &mut self,
+        activity: bd_collaboration::Activity,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(record) = self
+            .store
+            .as_ref()
+            .and_then(|s| s.load(activity).ok().flatten())
+        else {
+            self.notice = Some("Cannot load saved window");
+            cx.notify();
+            return;
+        };
+        self.session.window.merge_cross_activity(&record.window);
+        self.persist_active();
+        self.notice = Some("Merged findings into active context window");
+        cx.notify();
+    }
+
+    /// Assemble a preview of the exact evidence packet the next local model turn receives.
+    pub fn context_packet_preview(&self) -> (usize, usize, String) {
+        let doc_text = self.field_text(View::Editor);
+        let revolving_labels: Vec<String> = self
+            .session
+            .window
+            .active()
+            .into_iter()
+            .map(|item| item.label.clone())
+            .collect();
+        let active_view = match self.view {
+            View::Git => "Git",
+            View::Dock if self.dock_page == View::Git => "Git",
+            View::Chat => "Chat",
+            _ => "Editor",
+        };
+        let selected = {
+            let r = self.session.selection.range();
+            if !r.is_empty() {
+                self.session.snapshot().read(r)
+            } else {
+                None
+            }
+        };
+        let git_context = self.git_state.as_ref().map(|g| g.context_summary());
+        let prompt = crate::model::build_system_prompt(
+            active_view,
+            self.session.name(),
+            &doc_text,
+            selected.as_deref(),
+            &self.preferences.context_scope,
+            &revolving_labels,
+            git_context.as_deref(),
+        );
+        let turns = self
+            .session
+            .journal
+            .since(self.session.journal.floor())
+            .map_or(0, |e| e.len().min(12));
+        (prompt.len(), turns, prompt)
+    }
+
     pub fn reset_keys(&mut self) {
         self.bindings = Bindings::new(self.preferences.keymap());
     }
@@ -533,6 +702,7 @@ impl Workspace {
 
     pub fn git_select_file(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(g) = &mut self.git_state {
+            g.selected_commit = None;
             g.selected_file = idx.min(g.snapshot.files.len().saturating_sub(1));
             g.reload_diff();
             if let Some(diff) = &g.current_diff {
@@ -544,6 +714,46 @@ impl Workspace {
                     false,
                     85,
                 );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn git_select_commit(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            g.selected_commit = Some(idx.min(g.snapshot.commits.len().saturating_sub(1)));
+            g.reload_diff();
+            if let Some(first) = g.commit_diffs.first().cloned() {
+                g.current_diff = Some(first);
+            }
+            if let Some(c) = g.snapshot.commits.get(idx) {
+                self.session.window.include(
+                    format!("commit:{}", c.short_id),
+                    bd_collaboration::EntityRef::External(format!("git:commit:{}", c.id)),
+                    format!("Commit {} · {}", c.short_id, c.summary),
+                    false,
+                    85,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn git_stage_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state
+            && let Some(diff) = g.current_diff.clone()
+        {
+            match bd_git::stage_hunk(&g.root, &diff, hunk_idx) {
+                Ok(()) => {
+                    self.notice = g.refresh().err().or(Some("Hunk staged"));
+                }
+                Err(bd_git::Error::Stale) => {
+                    let _ = g.refresh();
+                    self.notice = Some("File changed on disk while reviewing · Diff refreshed");
+                }
+                Err(_) => {
+                    self.notice = Some("Could not stage hunk");
+                }
             }
         }
         cx.notify();
@@ -784,7 +994,11 @@ impl Workspace {
                 _ => {}
             }
             if key.key == "s" {
-                self.save_copy(cx);
+                if key.modifiers.shift {
+                    self.save_copy(cx);
+                } else {
+                    self.save_active(false, cx);
+                }
                 return;
             }
             if key.key == "q" {
@@ -959,6 +1173,94 @@ impl Render for Workspace {
                             ),
                     )
                     .child(footer)
+            })
+            .when_some(self.save_conflict.clone(), |root, disk_text| {
+                let draft_text = self.field_text(View::Editor);
+                let diff = bd_git::diff_text(self.session.name(), &disk_text, &draft_text, 2);
+                let mut preview = div()
+                    .id("conflict-diff")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .rounded_lg()
+                    .bg(bd_gui::canvas_bg())
+                    .border_1()
+                    .border_color(color(Role::Border))
+                    .p_3()
+                    .font_family("Noto Sans Mono")
+                    .text_size(px(12.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.));
+                for hunk in diff.hunks.iter().take(4) {
+                    for line in hunk.to_unified_lines().iter().take(24) {
+                        let (prefix, role) = match line.kind {
+                            bd_git::LineKind::Added => ("+ ", Role::Success),
+                            bd_git::LineKind::Removed => ("- ", Role::Error),
+                            _ => ("  ", Role::Muted),
+                        };
+                        let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
+                        preview = preview.child(
+                            div()
+                                .text_color(color(role))
+                                .child(format!("{prefix}{text}")),
+                        );
+                    }
+                }
+                root.child(
+                    bd_gui::modal_backdrop().child(
+                        bd_gui::modal_card("File changed on disk", 640.)
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(color(Role::Muted))
+                                    .child("Another program modified this file while you were editing. Review disk (-) vs your draft (+):"),
+                            )
+                            .child(preview)
+                            .child(
+                                bd_gui::row()
+                                    .justify_between()
+                                    .child(
+                                        bd_gui::button_variant(
+                                            "conflict-overwrite",
+                                            "Keep my draft",
+                                            bd_gui::ButtonVariant::Danger,
+                                        )
+                                        .on_click(cx.listener(|h, _, _, cx| h.save_active(true, cx))),
+                                    )
+                                    .child(
+                                        bd_gui::row()
+                                            .child(
+                                                bd_gui::button(
+                                                    "conflict-reload",
+                                                    "Reload disk",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|h, _, _, cx| {
+                                                    h.reload_from_disk(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                bd_gui::button(
+                                                    "conflict-copy",
+                                                    "Save copy",
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(|h, _, _, cx| {
+                                                    h.save_conflict = None;
+                                                    h.save_copy(cx);
+                                                })),
+                                            )
+                                            .child(
+                                                bd_gui::button("conflict-cancel", "Cancel", true)
+                                                    .on_click(cx.listener(|h, _, _, cx| {
+                                                        h.save_conflict = None;
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    ),
+                            ),
+                    ),
+                )
             })
             .children(bd_gui::resize_grips(window))
     }
