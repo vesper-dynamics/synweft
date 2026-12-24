@@ -239,8 +239,13 @@ impl Workspace {
                             .on_click(cx.listener(|h, _, _, cx| h.toggle(Panel::Left, cx))),
                     )
                     .child(
-                        icon("git", "Git status   Ctrl 4", self.git_panel && !self.quiet)
-                            .on_click(cx.listener(|h, _, _, cx| h.toggle(Panel::Bottom, cx))),
+                        icon(
+                            "git",
+                            "Git workspace   Ctrl 4",
+                            self.view == View::Git
+                                || (self.view == View::Dock && self.dock_page == View::Git),
+                        )
+                        .on_click(cx.listener(|h, _, _, cx| h.switch(View::Git, cx))),
                     )
                     .child(
                         icon(
@@ -272,7 +277,10 @@ impl Workspace {
             && !window.is_fullscreen();
         let controls = window.window_controls();
         let maximized = window.is_maximized();
-        let in_editor = matches!(self.view, View::Editor | View::Dock);
+        let in_git =
+            self.view == View::Git || (self.view == View::Dock && self.dock_page == View::Git);
+        let in_editor =
+            self.view == View::Editor || (self.view == View::Dock && self.dock_page != View::Git);
         let in_chat = self.view == View::Chat;
         let is_md = crate::markdown::is_markdown(self.session.name());
         let brand = row()
@@ -320,6 +328,10 @@ impl Workspace {
             .child(
                 pill("focus-chat", "Chat", in_chat)
                     .on_click(cx.listener(|h, _, _, cx| h.switch(View::Chat, cx))),
+            )
+            .child(
+                pill("focus-git", "Git", in_git)
+                    .on_click(cx.listener(|h, _, _, cx| h.switch(View::Git, cx))),
             );
 
         let (_, right) = self.widths();
@@ -356,7 +368,7 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|h, _, _, cx| h.focus_mode(cx))),
             )
-            .when(in_editor, |d| {
+            .when(in_editor || in_git, |d| {
                 d.child(
                     icon("right", "Assistant panel   Ctrl Alt B", right > 0.)
                         .on_click(cx.listener(|h, _, _, cx| h.toggle(Panel::Right, cx))),
@@ -431,10 +443,11 @@ impl Workspace {
             .child(
                 icon(
                     "git",
-                    "Git status at launch   Ctrl 4",
-                    self.git_panel && !self.quiet,
+                    "Git workspace   Ctrl 4",
+                    self.view == View::Git
+                        || (self.view == View::Dock && self.dock_page == View::Git),
                 )
-                .on_click(cx.listener(|h, _, _, cx| h.toggle(Panel::Bottom, cx))),
+                .on_click(cx.listener(|h, _, _, cx| h.switch(View::Git, cx))),
             )
             .child(
                 icon("review", "Review   Ctrl 3", self.view == View::Review)

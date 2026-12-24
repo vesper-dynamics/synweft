@@ -66,23 +66,34 @@ pub(crate) enum StreamEvent {
     Error(String),
 }
 
-/// Build a bounded system prompt from the active draft, scope, and optional anchored passage.
+/// Build a bounded system prompt from the active view, draft, optional anchored
+/// passage, revolving context window, and live Git state/diff.
 pub(crate) fn build_system_prompt(
+    active_view: &str,
     doc_name: &str,
     doc_text: &str,
     selection: Option<&str>,
     scope: &str,
     revolving_labels: &[String],
+    git_context: Option<&str>,
 ) -> String {
     let mut prompt = String::from(
         "You are Synweft's local AI collaborator. Answer clearly and concisely. \
-         You are reading the user's active document and conversation directly—never ask them to copy-paste it.",
+         You are reading the user's active workspace (editor draft, Git status/diff, and conversation) directly—never ask them to copy-paste it.",
     );
-    prompt.push_str("\n\nActive document: ");
+    prompt.push_str("\n\nCurrent focus page: ");
+    prompt.push_str(active_view);
+    prompt.push_str("\nActive document: ");
     prompt.push_str(doc_name);
     if !revolving_labels.is_empty() {
         prompt.push_str("\nActive context window: ");
         prompt.push_str(&revolving_labels.join(", "));
+    }
+    if let Some(git) = git_context
+        && !git.trim().is_empty()
+    {
+        prompt.push_str("\n\nActive Git context:\n");
+        prompt.push_str(&truncate_utf8(git, 6000));
     }
     if let Some(sel) = selection
         && !sel.trim().is_empty()
@@ -420,14 +431,17 @@ mod tests {
     #[test]
     fn builds_bounded_system_prompt_with_selection_and_context() {
         let prompt = build_system_prompt(
+            "Git",
             "concept.md",
             "# Synweft\nBody",
             Some("Body"),
             "Active draft",
             &["concept.md".into()],
+            Some("Branch: main\nFile diff: concept.md"),
         );
         assert!(prompt.contains("concept.md"));
         assert!(prompt.contains("Selected / anchored passage"));
         assert!(prompt.contains("# Synweft"));
+        assert!(prompt.contains("Active Git context"));
     }
 }

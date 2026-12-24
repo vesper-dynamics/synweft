@@ -38,17 +38,20 @@ pub fn run_space(
         let path = std::path::absolute(project).map_err(|_| "Invalid project folder")?;
         space.folder(&path, true)?;
     }
-    let git = root
-        .map(bd_git::inspect)
-        .transpose()
-        .map_err(|_| "Cannot read Git status. Supply a trusted worktree root.")?;
+    let git_state = if let Some(root) = root {
+        Some(crate::plugins::git::GitState::open(root)?)
+    } else if let Some(project) = project {
+        crate::plugins::git::GitState::open(project).ok()
+    } else {
+        None
+    };
     let opened = std::rc::Rc::new(std::cell::Cell::new(false));
     let success = opened.clone();
     bd_gui::application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         let result = cx.open_window(bd_gui::client_window(cx), move |window, cx| {
             window.set_window_title(&format!("Synweft · {}", session.name()));
-            let app = Workspace::open(session, git, window, cx);
+            let app = Workspace::open(session, git_state, window, cx);
             app.update(cx, |host, _| {
                 host.space = space;
                 if show_project {
@@ -75,8 +78,9 @@ pub fn run_space(
 pub(crate) struct Workspace {
     pub focus: FocusHandle,
     pub session: Session,
-    pub git: Option<bd_git::Status>,
+    pub git_state: Option<crate::plugins::git::GitState>,
     pub view: View,
+    pub dock_page: View,
     pub notice: Option<&'static str>,
     pub chat_scroll: ScrollHandle,
     pub preview_scroll: ScrollHandle,
@@ -116,7 +120,7 @@ pub(crate) struct Workspace {
 impl Workspace {
     fn open(
         session: Session,
-        git: Option<bd_git::Status>,
+        git_state: Option<crate::plugins::git::GitState>,
         window: &mut Window,
         cx: &mut App,
     ) -> gpui::Entity<Self> {
@@ -138,8 +142,9 @@ impl Workspace {
             let mut host = Workspace {
                 focus,
                 session,
-                git,
+                git_state,
                 view: View::Editor,
+                dock_page: View::Editor,
                 notice: None,
                 chat_scroll: ScrollHandle::new(),
                 preview_scroll: ScrollHandle::new(),
@@ -336,12 +341,21 @@ impl Workspace {
             .into_iter()
             .map(|item| item.label.clone())
             .collect();
+        let active_view = match self.view {
+            View::Git => "Git",
+            View::Dock if self.dock_page == View::Git => "Git",
+            View::Chat => "Chat",
+            _ => "Editor",
+        };
+        let git_context = self.git_state.as_ref().map(|g| g.context_summary());
         let system = crate::model::build_system_prompt(
+            active_view,
             self.session.name(),
             &doc_text,
             selected_text.as_deref(),
             &self.preferences.context_scope,
             &revolving_labels,
+            git_context.as_deref(),
         );
         let mut messages = vec![crate::model::ChatMessage {
             role: "system",
@@ -500,12 +514,120 @@ impl Workspace {
         cx.notify();
     }
 
-    pub fn switch(&mut self, view: View, cx: &mut Context<Self>) {
-        if view == View::Git {
-            self.toggle(Panel::Bottom, cx);
-            return;
+    pub fn git_refresh(&mut self, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            self.notice = g.refresh().err();
         }
+        cx.notify();
+    }
 
+    pub fn git_select_file(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            g.selected_file = idx.min(g.snapshot.files.len().saturating_sub(1));
+            g.reload_diff();
+            if let Some(diff) = &g.current_diff {
+                let path = diff.path.clone();
+                self.session.window.include(
+                    format!("git:{path}"),
+                    bd_collaboration::EntityRef::External(format!("git:diff:{path}")),
+                    format!("Git diff · {path}"),
+                    false,
+                    85,
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn git_toggle_stage(&mut self, path: &str, stage: bool, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            let res = if stage {
+                bd_git::stage(&g.root, path)
+            } else {
+                bd_git::unstage(&g.root, path)
+            };
+            self.notice = match res {
+                Ok(()) => g.refresh().err(),
+                Err(_) => Some("Failed to update Git index"),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn git_stage_all(&mut self, stage: bool, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            let res = if stage {
+                bd_git::stage_all(&g.root)
+            } else {
+                bd_git::unstage_all(&g.root)
+            };
+            self.notice = match res {
+                Ok(()) => g.refresh().err(),
+                Err(_) => Some("Failed to update Git index"),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn git_commit_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            let msg = g.commit_draft.trim().to_owned();
+            if msg.is_empty() {
+                g.editing_commit = true;
+                self.notice = Some("Enter a commit message");
+            } else {
+                match bd_git::commit(&g.root, &msg) {
+                    Ok(()) => {
+                        g.commit_draft.clear();
+                        g.editing_commit = false;
+                        self.notice = g.refresh().err();
+                    }
+                    Err(_) => {
+                        self.notice = Some("Commit failed (stage changes and check git user)");
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn git_switch_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
+        if let Some(g) = &mut self.git_state {
+            self.notice = match bd_git::switch_branch(&g.root, branch) {
+                Ok(()) => g.refresh().err(),
+                Err(_) => Some("Cannot switch branch"),
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn choose_git_repo(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(selected))) = paths.await
+                && let Some(path) = selected.first()
+            {
+                let _ = this.update(cx, |host, cx| {
+                    match crate::plugins::git::GitState::open(path) {
+                        Ok(state) => {
+                            host.git_state = Some(state);
+                            host.notice = None;
+                        }
+                        Err(e) => host.notice = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn switch(&mut self, view: View, cx: &mut Context<Self>) {
         self.dragging = false;
         self.composition = None;
         if view == View::Menu {
@@ -516,6 +638,14 @@ impl Workspace {
                 self.view = view;
             }
         } else {
+            if matches!(view, View::Editor | View::Git) {
+                self.dock_page = view;
+            }
+            if view == View::Git
+                && let Some(g) = &mut self.git_state
+            {
+                let _ = g.refresh();
+            }
             self.view = view;
         }
         match self.view {
@@ -800,7 +930,14 @@ impl Render for Workspace {
                             .min_h_0()
                             .bg(bd_gui::canvas_bg())
                             .child(
-                                if matches!(self.view, View::Editor | View::Dock | View::Chat) {
+                                if self.view == View::Git
+                                    || (self.view == View::Dock && self.dock_page == View::Git)
+                                {
+                                    (View::Git.plugin().render)(self, wide, cx)
+                                } else if matches!(
+                                    self.view,
+                                    View::Editor | View::Dock | View::Chat
+                                ) {
                                     crate::plugins::editor::render_morph(self, wide, cx)
                                 } else {
                                     (active.render)(self, wide, cx)

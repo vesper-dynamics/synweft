@@ -1,7 +1,7 @@
 //! Compiled contributions. Each view provides a stable action, keyboard route and renderer.
-mod chat;
+pub(crate) mod chat;
 pub(crate) mod editor;
-mod git;
+pub(crate) mod git;
 pub(crate) mod menu;
 mod review;
 use crate::workspace::Workspace;
